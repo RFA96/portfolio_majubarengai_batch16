@@ -3,6 +3,7 @@ let currentLanguage = 'id';
 let recognition = null;
 let isRecording = false;
 let allLocations = [];
+let allHotelCities = [];
 let selectedSuggestionIndex = -1;
 
 // Initialize Speech Recognition
@@ -193,28 +194,30 @@ $(document).ready(function() {
         loadHotels(filters);
     });
     
-    // Chatbot toggle
-    $('#chatbotToggle').click(function() {
-        $('#chatbotWindow').addClass('active');
+    // Assistant open / close
+    $('#assistantToggle').click(openAssistant);
+    $('#assistantClose').click(closeAssistant);
+    $(document).on('keydown', function(e) {
+        if (e.key === 'Escape' && $('#assistantPanel').hasClass('active')) {
+            closeAssistant();
+        }
     });
-    
-    $('#chatbotClose').click(function() {
-        $('#chatbotWindow').removeClass('active');
-    });
-    
+
     // Language toggle
     $('#langToggle').click(function() {
         currentLanguage = currentLanguage === 'id' ? 'en' : 'id';
-        $(this).text(currentLanguage === 'id' ? '🇮🇩 ID' : '🇬🇧 EN');
-        
-        const welcomeMsg = currentLanguage === 'id' 
-            ? 'Halo! Saya asisten hotel Anda. Bagaimana saya bisa membantu Anda hari ini?'
-            : 'Hello! I am your hotel assistant. How can I help you today?';
-        $('#welcomeMessage').text(welcomeMsg);
-        
-        $('#chatInput').attr('placeholder', 
-            currentLanguage === 'id' ? 'Ketik pesan Anda...' : 'Type your message...');
-        
+        const t = T[currentLanguage];
+
+        $(this).text(t.langCode).attr('aria-label', t.langSwitch);
+        $('#assistantSubtitle').text(t.subtitle);
+        $('#welcomeMessage').text(t.welcome);
+        $('#chatInput').attr('placeholder', t.placeholder).attr('aria-label', t.inputLabel);
+        $('#assistantToggle').attr('aria-label', t.openLabel);
+        $('#assistantClose').attr('aria-label', t.closeLabel);
+        $('#voiceBtn').attr('aria-label', t.voiceLabel);
+        $('#sendBtn').attr('aria-label', t.sendLabel);
+        renderStarterChips();
+
         if (recognition) {
             recognition.lang = currentLanguage === 'id' ? 'id-ID' : 'en-US';
         }
@@ -339,86 +342,229 @@ function bookHotel(hotelId, event) {
     window.location.href = `/booking?hotel_id=${hotelId}`;
 }
 
-// Send chat message
+// --- Assistant ---------------------------------------------------------------
+// The server answers with { reply, hotels, suggestions }. Prose stays prose and
+// every hotel is rendered as a card built from database rows, so no price,
+// rating or room count on screen can come from the model.
+
+const T = {
+    id: {
+        langCode: 'ID',
+        langSwitch: 'Ganti bahasa ke Inggris',
+        openLabel: 'Buka asisten pemesanan',
+        closeLabel: 'Tutup asisten',
+        voiceLabel: 'Bicara, bukan mengetik',
+        sendLabel: 'Kirim pesan',
+        inputLabel: 'Pesan untuk asisten',
+        subtitle: 'Cari hotel dari katalog kami',
+        welcome: 'Halo. Saya bisa mencarikan hotel dari katalog kami. Sebutkan kota atau kisaran harga Anda.',
+        placeholder: 'Kota, harga, atau fasilitas...',
+        thinking: 'Mencari di katalog',
+        book: 'Pesan kamar',
+        full: 'Kamar penuh',
+        night: 'per malam',
+        rooms: function(n) { return n + ' kamar'; },
+        more: function(n) { return '+' + n + ' lagi'; },
+        starter: function(city) { return 'Hotel di ' + city; },
+        failTitle: 'Pesan tidak terkirim',
+        failBody: 'Asisten tidak bisa dihubungi. Periksa koneksi Anda, lalu kirim ulang.',
+        retry: 'Kirim ulang',
+        emptyTitle: 'Belum ada hotel yang cocok',
+        emptyBody: 'Katalog kami baru mencakup kota berikut. Pilih salah satu untuk melihat pilihannya.'
+    },
+    en: {
+        langCode: 'EN',
+        langSwitch: 'Switch language to Indonesian',
+        openLabel: 'Open booking assistant',
+        closeLabel: 'Close assistant',
+        voiceLabel: 'Speak instead of typing',
+        sendLabel: 'Send message',
+        inputLabel: 'Message for the assistant',
+        subtitle: 'Search our hotel catalog',
+        welcome: 'Hello. I can search our hotel catalog for you. Tell me a city or a price range.',
+        placeholder: 'City, price, or facility...',
+        thinking: 'Searching the catalog',
+        book: 'Book a room',
+        full: 'Fully booked',
+        night: 'per night',
+        rooms: function(n) { return n + ' rooms'; },
+        more: function(n) { return '+' + n + ' more'; },
+        starter: function(city) { return 'Hotels in ' + city; },
+        failTitle: 'Message not sent',
+        failBody: 'The assistant could not be reached. Check your connection, then send it again.',
+        retry: 'Send again',
+        emptyTitle: 'No hotel matches that yet',
+        emptyBody: 'Our catalog covers these cities so far. Pick one to see what is there.'
+    }
+};
+
+function el(tag, cls, text) {
+    const node = document.createElement(tag);
+    if (cls) node.className = cls;
+    if (text != null) node.textContent = text;
+    return node;
+}
+
+function openAssistant() {
+    $('#assistantPanel').addClass('active');
+    $('#assistantToggle').attr('aria-expanded', 'true');
+    $('#chatInput').focus();
+}
+
+function closeAssistant() {
+    $('#assistantPanel').removeClass('active');
+    $('#assistantToggle').attr('aria-expanded', 'false').focus();
+}
+
+function scrollLog() {
+    const log = document.getElementById('assistantLog');
+    log.scrollTop = log.scrollHeight;
+}
+
+function chipRow(labels) {
+    const row = el('div', 'chips');
+    labels.forEach(function(label) {
+        const chip = el('button', 'chip', label);
+        chip.type = 'button';
+        chip.onclick = function() { sendMessage(label); };
+        row.append(chip);
+    });
+    return row;
+}
+
+// Horizontal card: the panel is narrow and tall, so this shape fits three
+// hotels in the height the page's vertical cards give to one. Cards are
+// deliberately identical, because the reader is comparing peers and a
+// comparison only works when the shape stays constant between them.
+function hotelCard(hotel, t) {
+    const card = el('article', 'hcard');
+    const top = el('div', 'hcard-top');
+
+    const shot = el('div', 'hcard-shot');
+    const img = el('img');
+    img.src = hotel.image_url || '';
+    img.alt = hotel.name;
+    img.loading = 'lazy';
+    img.onerror = function() { img.style.visibility = 'hidden'; };
+    shot.append(img, el('span', 'hcard-rating', parseFloat(hotel.rating).toFixed(1)));
+
+    const body = el('div', 'hcard-body');
+    body.append(el('h4', 'hcard-name', hotel.name), el('p', 'hcard-where', hotel.location));
+
+    const amenities = Array.isArray(hotel.amenities) ? hotel.amenities : [];
+    if (amenities.length) {
+        const tags = el('div', 'hcard-tags');
+        amenities.slice(0, 2).forEach(function(a) { tags.append(el('span', 'hcard-tag', a)); });
+        if (amenities.length > 2) {
+            tags.append(el('span', 'hcard-tag', t.more(amenities.length - 2)));
+        }
+        body.append(tags);
+    }
+    top.append(shot, body);
+
+    const rooms = parseInt(hotel.available_rooms, 10) || 0;
+    const foot = el('div', 'hcard-foot');
+    const prices = el('div');
+    prices.append(
+        el('p', 'hcard-price', 'Rp ' + Math.round(parseFloat(hotel.price_per_night)).toLocaleString('id-ID')),
+        el('p', 'hcard-unit', rooms > 0 ? t.night + ' \u00b7 ' + t.rooms(rooms) : t.night)
+    );
+
+    // A hotel with no rooms left gets a label, not a button that cannot deliver.
+    let action;
+    if (rooms > 0) {
+        action = el('button', 'hcard-book', t.book);
+        action.type = 'button';
+        action.onclick = function() { window.location.href = '/booking?hotel_id=' + hotel.id; };
+    } else {
+        action = el('span', 'hcard-unit', t.full);
+    }
+
+    foot.append(prices, action);
+    card.append(top, foot);
+    return card;
+}
+
+function renderStarterChips() {
+    const row = document.getElementById('starterChips');
+    if (!row) return;
+    const t = T[currentLanguage];
+    row.replaceChildren();
+    allHotelCities.slice(0, 3).forEach(function(city) {
+        const chip = el('button', 'chip', t.starter(city));
+        chip.type = 'button';
+        chip.onclick = function() { sendMessage(t.starter(city)); };
+        row.append(chip);
+    });
+}
+
 function sendMessage(message, isVoiceInput = false) {
     if (!message) return;
+    const t = T[currentLanguage];
+    const log = document.getElementById('assistantLog');
 
-    // Add user message to chat
-    const userBubble = `
-        <div class="chat-message user">
-            <div class="chat-bubble user">
-                <p class="text-sm">${escapeHtml(message)}</p>
-            </div>
-        </div>
-    `;
-    $('#chatMessages').append(userBubble);
+    const mine = el('div', 'turn me lands');
+    mine.append(el('div', 'bubble me', message));
+    log.append(mine);
     $('#chatInput').val('');
-    scrollChatToBottom();
+    $('#starterChips').empty();
+    scrollLog();
 
-    // Show typing indicator
-    const typingIndicator = `
-        <div class="chat-message bot typing-indicator">
-            <div class="chat-bubble bot">
-                <p class="text-sm">...</p>
-            </div>
-        </div>
-    `;
-    $('#chatMessages').append(typingIndicator);
-    scrollChatToBottom();
+    // Loading state says what it is doing, not just that something is happening.
+    const waiting = el('div', 'turn bot');
+    const waitBubble = el('div', 'bubble bot');
+    const dots = el('div', 'assistant-typing');
+    dots.append(el('i'), el('i'), el('i'), el('span', null, t.thinking));
+    waitBubble.append(dots);
+    waiting.append(waitBubble);
+    log.append(waiting);
+    scrollLog();
 
-    // Send to API
     $.ajax({
         url: '/api/chatbot/chat',
         method: 'POST',
         contentType: 'application/json',
-        data: JSON.stringify({
-            message: message,
-            language: currentLanguage
-        }),
-        success: function(data) {
-            $('.typing-indicator').remove();
+        data: JSON.stringify({ message: message, language: currentLanguage })
+    }).done(function(data) {
+        waiting.remove();
+        const turn = el('div', 'turn bot lands');
+        turn.append(el('div', 'bubble bot', data.reply));
+        (data.hotels || []).forEach(function(hotel) { turn.append(hotelCard(hotel, t)); });
 
-            const botBubble = `
-                <div class="chat-message bot">
-                    <div class="chat-bubble bot">
-                        <div class="text-sm">${markdownToHtml(data.response)}</div>
-                    </div>
-                </div>
-            `;
-            $('#chatMessages').append(botBubble);
-            scrollChatToBottom();
-
-            // Use Speech Synthesis for response only if input was voice
-            if (isVoiceInput && 'speechSynthesis' in window) {
-                const utterance = new SpeechSynthesisUtterance(data.response);
-                utterance.lang = currentLanguage === 'id' ? 'id-ID' : 'en-US';
-                utterance.rate = 1.0;
-                window.speechSynthesis.speak(utterance);
-            }
-        },
-        error: function() {
-            $('.typing-indicator').remove();
-            const errorMsg = currentLanguage === 'id' 
-                ? 'Maaf, terjadi kesalahan. Silakan coba lagi.'
-                : 'Sorry, an error occurred. Please try again.';
-            
-            const botBubble = `
-                <div class="chat-message bot">
-                    <div class="chat-bubble bot">
-                        <p class="text-sm">${errorMsg}</p>
-                    </div>
-                </div>
-            `;
-            $('#chatMessages').append(botBubble);
-            scrollChatToBottom();
+        // Nothing matched: name the cause and hand over the cities that do exist,
+        // as chips that run the search rather than as a dead "no results" line.
+        if (data.noMatch && (data.cities || []).length) {
+            const note = el('div', 'assistant-note');
+            note.append(el('b', null, t.emptyTitle), el('span', null, t.emptyBody));
+            turn.append(note, chipRow(data.cities.map(t.starter)));
         }
-    });
-}
 
-// Scroll chat to bottom
-function scrollChatToBottom() {
-    const chatMessages = document.getElementById('chatMessages');
-    chatMessages.scrollTop = chatMessages.scrollHeight;
+        // When nothing matched, the city chips are the follow-up; a second row of
+        // model suggestions would repeat them.
+        if (!data.noMatch && (data.suggestions || []).length) {
+            turn.append(chipRow(data.suggestions));
+        }
+        log.append(turn);
+        scrollLog();
+
+        if (isVoiceInput && 'speechSynthesis' in window) {
+            const utterance = new SpeechSynthesisUtterance(data.reply);
+            utterance.lang = currentLanguage === 'id' ? 'id-ID' : 'en-US';
+            window.speechSynthesis.speak(utterance);
+        }
+    }).fail(function() {
+        waiting.remove();
+        // Error state names what failed and offers the same message again.
+        const turn = el('div', 'turn bot lands');
+        const note = el('div', 'assistant-note');
+        const retry = el('button', 'assistant-retry', t.retry);
+        retry.type = 'button';
+        retry.onclick = function() { turn.remove(); sendMessage(message, isVoiceInput); };
+        note.append(el('b', null, t.failTitle), el('span', null, t.failBody), retry);
+        turn.append(note);
+        log.append(turn);
+        scrollLog();
+    });
 }
 
 // Escape HTML to prevent XSS
@@ -439,17 +585,21 @@ function loadLocations() {
         url: '/api/hotels',
         method: 'GET',
         success: function(hotels) {
-            // Extract unique locations and hotel names
             const locations = new Set();
-            hotels.forEach(hotel => {
+            const cities = new Set();
+            hotels.forEach(function(hotel) {
                 if (hotel.location) {
                     locations.add(hotel.location);
+                    cities.add(hotel.location.split(',')[0].trim());
                 }
                 if (hotel.name) {
                     locations.add(hotel.name);
                 }
             });
             allLocations = Array.from(locations).sort();
+            // Starter chips name cities that are really in the catalog.
+            allHotelCities = Array.from(cities);
+            renderStarterChips();
         },
         error: function() {
             console.error('Failed to load locations');
@@ -508,47 +658,4 @@ function updateSelectedSuggestion(suggestions) {
             container.scrollTop(container.scrollTop() + (selectedTop + selectedHeight - containerHeight));
         }
     }
-}
-
-// Convert markdown to HTML for readable formatting
-function markdownToHtml(text) {
-    // First escape HTML
-    let html = escapeHtml(text);
-
-    // Convert markdown formatting to HTML
-    // Bold: **text** or __text__
-    html = html.replace(/\*\*(.+?)\*\*/g, '<strong>$1</strong>');
-    html = html.replace(/__(.+?)__/g, '<strong>$1</strong>');
-
-    // Italic: *text* or _text_
-    html = html.replace(/\*(.+?)\*/g, '<em>$1</em>');
-    html = html.replace(/_(.+?)_/g, '<em>$1</em>');
-
-    // Headers: ## Header
-    html = html.replace(/^### (.+)$/gm, '<h4 class="font-bold text-sm mt-2 mb-1">$1</h4>');
-    html = html.replace(/^## (.+)$/gm, '<h3 class="font-bold text-base mt-2 mb-1">$1</h3>');
-    html = html.replace(/^# (.+)$/gm, '<h2 class="font-bold text-lg mt-2 mb-1">$1</h2>');
-
-    // Bullet lists: - item or * item
-    html = html.replace(/^[\-\*] (.+)$/gm, '<li class="ml-4">• $1</li>');
-
-    // Numbered lists: 1. item
-    html = html.replace(/^\d+\. (.+)$/gm, '<li class="ml-4">$1</li>');
-
-    // Code blocks: `code`
-    html = html.replace(/`(.+?)`/g, '<code class="bg-gray-100 px-1 rounded text-xs">$1</code>');
-
-    // Line breaks (preserve double line breaks as paragraphs)
-    html = html.split('\n\n').map(para => {
-        if (para.includes('<li')) {
-            return '<ul class="my-1">' + para + '</ul>';
-        } else if (para.includes('<h')) {
-            return para;
-        } else if (para.trim()) {
-            return '<p class="mb-2">' + para.replace(/\n/g, '<br>') + '</p>';
-        }
-        return para;
-    }).join('');
-
-    return html;
 }

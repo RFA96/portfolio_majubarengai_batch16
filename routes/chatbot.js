@@ -1,91 +1,137 @@
 const express = require('express');
 const router = express.Router();
 const db = require('../config/database');
-const { GoogleGenAI } = require('@google/genai');
+const { GoogleGenAI, Type } = require('@google/genai');
 
-// Chatbot endpoint
+// The model picks hotel IDs only. Every price, rating and room count on screen
+// is read back from the database below, so the model cannot invent a number.
+const REPLY_SCHEMA = {
+  type: Type.OBJECT,
+  properties: {
+    reply: {
+      type: Type.STRING,
+      description: 'One or two short sentences. Never list prices, ratings or facilities here.'
+    },
+    hotelIds: {
+      type: Type.ARRAY,
+      description: 'IDs of matching hotels from the catalog, best match first. Empty if none match.',
+      items: { type: Type.INTEGER }
+    },
+    noMatch: {
+      type: Type.BOOLEAN,
+      description: 'True only when the user asked for hotels and nothing in the catalog matches.'
+    },
+    suggestions: {
+      type: Type.ARRAY,
+      description: 'Two or three follow-up questions the user could tap next, max 5 words each.',
+      items: { type: Type.STRING }
+    }
+  },
+  required: ['reply', 'hotelIds', 'noMatch', 'suggestions']
+};
+
+const CARD_FIELDS =
+  'id, name, location, price_per_night, rating, amenities, image_url, available_rooms';
+
+function buildPrompt(catalog, language) {
+  const rules = language === 'en'
+    ? `You are the booking assistant for a hotel site. Answer from this catalog only:
+${catalog}
+
+How to answer:
+- "reply" is one or two short sentences of plain conversation. The interface renders
+  the hotels as cards, so never repeat prices, ratings, facilities or room counts in "reply".
+- "hotelIds" holds the hotels you are recommending, best match first, at most four.
+- If nothing in the catalog matches, leave "hotelIds" empty and set "noMatch" to true.
+  The interface lists the available cities itself, so do not list them in "reply".
+- "suggestions" holds two or three short follow-ups the user could tap next.
+- Never invent a hotel, a price or a facility that is not in the catalog.
+Answer in English.`
+    : `Anda asisten pemesanan untuk situs hotel ini. Jawab hanya dari katalog berikut:
+${catalog}
+
+Cara menjawab:
+- "reply" berisi satu atau dua kalimat percakapan biasa. Antarmuka menampilkan hotel
+  sebagai kartu, jadi jangan pernah mengulang harga, rating, fasilitas atau jumlah kamar di "reply".
+- "hotelIds" berisi hotel yang Anda rekomendasikan, paling cocok lebih dulu, maksimal empat.
+- Kalau tidak ada yang cocok di katalog, kosongkan "hotelIds" dan set "noMatch" ke true.
+  Antarmuka sendiri yang menampilkan daftar kotanya, jadi jangan menyebutnya di "reply".
+- "suggestions" berisi dua atau tiga pertanyaan lanjutan singkat yang bisa diketuk pengguna.
+- Jangan pernah mengarang hotel, harga atau fasilitas yang tidak ada di katalog.
+Jawab dalam Bahasa Indonesia.`;
+
+  return rules;
+}
+
 router.post('/chat', async (req, res) => {
-  try {
-    const { message, language = 'id' } = req.body;
+  const language = req.body.language === 'en' ? 'en' : 'id';
+  const fallback = language === 'en'
+    ? 'Sorry, I could not reach the assistant. Try sending that again.'
+    : 'Maaf, asisten tidak bisa dihubungi. Coba kirim ulang pesannya.';
 
+  try {
+    const { message } = req.body;
     if (!message) {
       return res.status(400).json({ error: 'Message is required' });
     }
-
     if (!process.env.GEMINI_API_KEY) {
-      return res.status(500).json({ error: 'Gemini API key not configured' });
+      return res.status(500).json({ error: 'Gemini API key not configured', reply: fallback });
     }
 
-    // Get hotels data for context
-    const hotelsResult = await db.query('SELECT * FROM hotels ORDER BY rating DESC LIMIT 10');
-    const hotels = hotelsResult.rows;
-
-    // Prepare context for Gemini
-    const systemPrompt = language === 'en'
-      ? `You are a helpful hotel booking assistant. You help users find and book hotels.
-         Here are the available hotels in our system:
-         ${JSON.stringify(hotels, null, 2)}
-
-         You can help users with:
-         - Finding hotels based on their preferences (location, price, amenities)
-         - Providing hotel information and recommendations
-         - Guiding them through the booking process
-         - Answering questions about hotels and their facilities
-
-         IMPORTANT: Format your responses clearly:
-         - Use simple, natural language without excessive markdown
-         - Use bullet points (-) for lists
-         - Use **bold** only for hotel names or important highlights
-         - Keep responses concise and easy to read
-         - Avoid using ### headers unless absolutely necessary
-
-         Be friendly, concise, and helpful. If asked to book, guide them to use the booking form on the website.
-         Always respond in English.`
-      : `Anda adalah asisten pemesanan hotel yang ramah. Anda membantu pengguna mencari dan memesan hotel.
-         Berikut adalah hotel yang tersedia di sistem kami:
-         ${JSON.stringify(hotels, null, 2)}
-
-         Anda dapat membantu pengguna dengan:
-         - Mencari hotel berdasarkan preferensi mereka (lokasi, harga, fasilitas)
-         - Memberikan informasi dan rekomendasi hotel
-         - Memandu mereka melalui proses pemesanan
-         - Menjawab pertanyaan tentang hotel dan fasilitasnya
-
-         PENTING: Format respons Anda dengan jelas:
-         - Gunakan bahasa yang sederhana dan natural tanpa markdown berlebihan
-         - Gunakan bullet points (-) untuk daftar
-         - Gunakan **tebal** hanya untuk nama hotel atau highlight penting
-         - Jaga respons tetap ringkas dan mudah dibaca
-         - Hindari menggunakan ### header kecuali benar-benar diperlukan
-
-         Bersikaplah ramah, ringkas, dan membantu. Jika diminta untuk memesan, arahkan mereka untuk menggunakan formulir pemesanan di website.
-         Selalu jawab dalam Bahasa Indonesia.`;
-
-    // Initialize Gemini AI
+    const catalog = await db.query(`SELECT ${CARD_FIELDS} FROM hotels ORDER BY rating DESC`);
     const ai = new GoogleGenAI({ apiKey: process.env.GEMINI_API_KEY });
 
-    // Call Gemini API using official SDK
     const response = await ai.models.generateContent({
       model: 'gemini-2.5-flash',
-      contents: `${systemPrompt}\n\nUser: ${message}`,
-      generationConfig: {
+      contents: `${buildPrompt(JSON.stringify(catalog.rows), language)}\n\nUser: ${message}`,
+      config: {
         temperature: 0.7,
-        maxOutputTokens: 1000,
+        maxOutputTokens: 800,
+        responseMimeType: 'application/json',
+        responseSchema: REPLY_SCHEMA,
+        // Picking IDs out of a short catalog needs no reasoning pass, and thinking
+        // tokens would eat the output budget before any JSON is emitted.
+        thinkingConfig: { thinkingBudget: 0 }
       }
     });
 
-    const aiResponse = response.text ||
-                       (language === 'en' ? 'Sorry, I could not generate a response.' : 'Maaf, saya tidak dapat menghasilkan respons.');
+    let parsed = {};
+    try {
+      parsed = JSON.parse(response.text);
+    } catch (parseErr) {
+      console.error('Chatbot returned non-JSON:', response.text);
+    }
 
-    res.json({ response: aiResponse });
+    const ids = (Array.isArray(parsed.hotelIds) ? parsed.hotelIds : [])
+      .filter(id => Number.isInteger(id))
+      .slice(0, 4);
+
+    let hotels = [];
+    if (ids.length) {
+      const rows = await db.query(
+        `SELECT ${CARD_FIELDS} FROM hotels WHERE id = ANY($1::int[])`,
+        [ids]
+      );
+      hotels = rows.rows.sort((a, b) => ids.indexOf(a.id) - ids.indexOf(b.id));
+    }
+
+    // The empty state is built from the catalog, not from the model, so it always
+    // names cities that really exist.
+    const noMatch = parsed.noMatch === true && hotels.length === 0;
+    const cities = noMatch
+      ? [...new Set(catalog.rows.map(h => h.location.split(',')[0].trim()))]
+      : [];
+
+    res.json({
+      reply: parsed.reply || fallback,
+      hotels,
+      noMatch,
+      cities,
+      suggestions: (Array.isArray(parsed.suggestions) ? parsed.suggestions : []).slice(0, 3)
+    });
   } catch (err) {
     console.error('Error in chatbot:', err);
-    res.status(500).json({ 
-      error: 'Failed to process message',
-      response: req.body.language === 'en' 
-        ? 'Sorry, I encountered an error. Please try again later.' 
-        : 'Maaf, terjadi kesalahan. Silakan coba lagi nanti.'
-    });
+    res.status(500).json({ error: 'Failed to process message', reply: fallback });
   }
 });
 
