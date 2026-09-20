@@ -125,49 +125,24 @@ $(document).ready(function() {
         const minPrice = $('#searchMinPrice').val().trim();
         const maxPrice = $('#searchMaxPrice').val().trim();
 
-        // Validation: Check if all fields are filled
-        if (!location || !minPrice || !maxPrice) {
-            // Highlight empty fields
-            if (!location) {
-                $('#searchLocation').addClass('border-red-500');
-            } else {
-                $('#searchLocation').removeClass('border-red-500');
-            }
-            if (!minPrice) {
-                $('#searchMinPrice').addClass('border-red-500');
-            } else {
-                $('#searchMinPrice').removeClass('border-red-500');
-            }
-            if (!maxPrice) {
-                $('#searchMaxPrice').addClass('border-red-500');
-            } else {
-                $('#searchMaxPrice').removeClass('border-red-500');
-            }
+        // Every filter is optional. loadHotels and the /api/hotels handler both
+        // skip the ones that are blank, so a location on its own is a valid
+        // search, and an empty form just lists everything.
+        const min = minPrice.replace(/\./g, '');   // strip thousand separators
+        const max = maxPrice.replace(/\./g, '');
 
-            // Show error message
-            alert('Please fill in all search fields (Location, Min Price, and Max Price)');
-            return;
-        }
-
-        // Validate price range
-        const minPriceValue = parseInt(minPrice.replace(/\./g, ''));
-        const maxPriceValue = parseInt(maxPrice.replace(/\./g, ''));
-
-        if (minPriceValue > maxPriceValue) {
-            $('#searchMinPrice').addClass('border-red-500');
-            $('#searchMaxPrice').addClass('border-red-500');
+        if (min && max && parseInt(min) > parseInt(max)) {
+            $('#searchMinPrice, #searchMaxPrice').addClass('border-red-500');
             alert('Minimum price cannot be greater than maximum price');
             return;
         }
 
-        // Remove error highlighting
         $('#searchLocation, #searchMinPrice, #searchMaxPrice').removeClass('border-red-500');
 
-        const filters = {
-            location: location,
-            min_price: minPrice.replace(/\./g, ''), // Remove thousand separators
-            max_price: maxPrice.replace(/\./g, '')
-        };
+        const filters = {};
+        if (location) filters.location = location;
+        if (min) filters.min_price = min;
+        if (max) filters.max_price = max;
         loadHotels(filters);
     });
 
