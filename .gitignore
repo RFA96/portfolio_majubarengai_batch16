@@ -95,3 +95,6 @@ sessions/
 
 # Others
 .claude
+
+# generated demo capture frames
+demo/frames/
